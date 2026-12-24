@@ -14,7 +14,12 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
     steps:
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -29,8 +34,28 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -f "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -f "$SDKMANAGER" ]; then
+            echo "Android SDK Manager not found."
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
 
       - name: Prepare Capacitor project
         shell: bash
@@ -38,6 +63,7 @@ jobs:
           set -euo pipefail
 
           mkdir -p www
+
           cp Final_Shaft-Alignment-23-lite.html www/index.html
 
           npm init -y
@@ -50,6 +76,7 @@ jobs:
           npx cap init "Ebi.K Alignment" com.ebrahim.alignment --web-dir www
 
           npx cap add android
+
           npx cap sync android
 
       - name: Secure Android Manifest
@@ -67,9 +94,6 @@ jobs:
 
           android = "{http://schemas.android.com/apk/res/android}"
 
-          # Remove unnecessary permissions.
-          # Keep INTERNET because Capacitor may need it
-          # for its local WebView server.
           for element in list(root):
               if element.tag in (
                   "uses-permission",
@@ -89,9 +113,7 @@ jobs:
           app.set(android + "allowBackup", "false")
           app.set(android + "usesCleartextTraffic", "false")
 
-          # Let Android assign the debug mode automatically.
           app.attrib.pop(android + "debuggable", None)
-
           app.attrib.pop(android + "fullBackupContent", None)
 
           tree.write(
@@ -100,7 +122,7 @@ jobs:
               xml_declaration=True
           )
 
-          print("Manifest configuration completed.")
+          print("Manifest security configuration completed.")
           PY
 
       - name: Build Release APK
@@ -127,7 +149,7 @@ jobs:
           APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
 
           if [ ! -f "$APK" ]; then
-            echo "ERROR: Release APK not found."
+            echo "Release APK not found."
             exit 1
           fi
 
@@ -146,7 +168,7 @@ jobs:
 
           else
 
-            echo "WARNING: Using temporary signing key."
+            echo "WARNING: Temporary signing key is being generated."
 
             STORE_PASS="TemporaryTest123!"
             KEY_ALIAS="ebialignment"
@@ -166,8 +188,7 @@ jobs:
           export STORE_PASS
           export KEY_PASS
 
-          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" \
-            -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 
           "$BUILD_TOOLS/zipalign" \
             -f -p 4 \
@@ -187,8 +208,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" \
-            -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 
           "$BUILD_TOOLS/apksigner" verify \
             --verbose \
