@@ -1,0 +1,138 @@
+name: Build secure Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Create pinned Capacitor Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p www
+          cp Final_Shaft-Alignment-23-lite.html www/index.html
+          npm init -y
+          npm install --save-exact @capacitor/core@6.2.1 @capacitor/cli@6.2.1 @capacitor/android@6.2.1
+          npx cap init "Ebi.K Alignment" com.ebrahim.alignment --web-dir www
+          npx cap add android
+          npx cap sync android
+
+      - name: Apply Android privacy hardening
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text(encoding="utf-8")
+          # This app is designed to work offline. Remove all declared Android permissions.
+          s = re.sub(r'\s*<uses-permission(?:-sdk-\d+)?\b[^>]*/>', '', s, flags=re.I)
+          # Lock down backup/debug/cleartext at the application level.
+          m = re.search(r'<application\b[^>]*>', s, flags=re.I)
+          if not m:
+              raise SystemExit("AndroidManifest.xml: application element not found")
+          tag = m.group(0)
+          attrs = {
+              "android:allowBackup": "false",
+              "android:fullBackupContent": "false",
+              "android:debuggable": "false",
+              "android:usesCleartextTraffic": "false",
+          }
+          for key, value in attrs.items():
+              if re.search(r'\b' + re.escape(key) + r'\s*=', tag):
+                  tag = re.sub(r'\b' + re.escape(key) + r'\s*=\s*"[^"]*"', f'{key}="{value}"', tag)
+              else:
+                  tag = tag[:-1] + f' {key}="{value}">'
+          s = s[:m.start()] + tag + s[m.end():]
+          p.write_text(s, encoding="utf-8")
+          print("Manifest hardened: no uses-permission entries; backup/debug/cleartext disabled.")
+          PY
+          if grep -E '<uses-permission' android/app/src/main/AndroidManifest.xml; then
+            echo "Unexpected Android permission remains."
+            exit 1
+          fi
+
+      - name: Configure signing when repository secrets are present
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/alignment-release.jks"
+            {
+              echo ''
+              echo 'android {'
+              echo '  signingConfigs {'
+              echo '    release {'
+              echo "      storeFile file(\"$RUNNER_TEMP/alignment-release.jks\")"
+              echo '      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")'
+              echo '      keyAlias System.getenv("ANDROID_KEY_ALIAS")'
+              echo '      keyPassword System.getenv("ANDROID_KEY_PASSWORD")'
+              echo '    }'
+              echo '  }'
+              echo '  buildTypes {'
+              echo '    release { signingConfig signingConfigs.release }'
+              echo '  }'
+              echo '}'
+            } >> android/app/build.gradle
+            echo "SIGNING_READY=true" >> "$GITHUB_ENV"
+          else
+            echo "SIGNING_READY=false" >> "$GITHUB_ENV"
+            echo "No signing secrets found; an unsigned Release APK will be produced."
+          fi
+
+      - name: Build Release APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd android
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Verify Release manifest and APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          find android/app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print
+          test -n "$(find android/app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          if [ "$SIGNING_READY" = "true" ]; then
+            APK="$(find android/app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | head -1)"
+            "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify --verbose "$APK"
+          fi
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: EbiK-Alignment-Release
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
