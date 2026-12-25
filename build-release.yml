@@ -1,0 +1,148 @@
+name: Build secure Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -f "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -f "$SDKMANAGER" ]; then
+            echo "Android SDK Manager not found."
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Prepare Capacitor project and native plugins
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f Final_Shaft-Alignment-23-lite.html || { echo "HTML application file not found."; exit 1; }
+          mkdir -p www
+          cp Final_Shaft-Alignment-23-lite.html www/index.html
+          npm init -y
+          npm install \
+            @capacitor/core@6.2.1 \
+            @capacitor/cli@6.2.1 \
+            @capacitor/android@6.2.1 \
+            @capacitor/camera@6 \
+            @capacitor/filesystem@6 \
+            @capacitor/share@6
+          npx cap init "Ebi.K Alignment" com.ebrahim.alignment --web-dir www
+          npx cap add android
+          npx cap sync android
+
+      - name: Secure Android Manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          path = "android/app/src/main/AndroidManifest.xml"
+          uri = "http://schemas.android.com/apk/res/android"
+          android = "{" + uri + "}"
+          ET.register_namespace("android", uri)
+          tree = ET.parse(path)
+          root = tree.getroot()
+          for element in list(root):
+              if element.tag in ("uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"):
+                  name = element.get(android + "name", "")
+                  if name != "android.permission.INTERNET":
+                      root.remove(element)
+          app = root.find("application")
+          if app is None:
+              raise RuntimeError("Application element not found")
+          app.set(android + "allowBackup", "false")
+          app.set(android + "usesCleartextTraffic", "false")
+          app.attrib.pop(android + "debuggable", None)
+          app.attrib.pop(android + "fullBackupContent", None)
+          tree.write(path, encoding="utf-8", xml_declaration=True)
+          ET.parse(path)
+          print("Android Manifest updated and XML verified.")
+          PY
+
+      - name: Build Release APK
+        shell: bash
+        working-directory: android
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Sign Release APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "$APK" || { echo "Release APK not found."; exit 1; }
+          mkdir -p signed
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release-key.jks
+            STORE_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="$ANDROID_KEY_PASSWORD"
+          else
+            echo "WARNING: Temporary signing key is for testing only."
+            STORE_PASS="TemporaryTest123!"
+            KEY_ALIAS="ebialignment"
+            KEY_PASS="TemporaryTest123!"
+            keytool -genkeypair -keystore release-key.jks -storepass "$STORE_PASS" -keypass "$KEY_PASS" -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=EbiK Alignment, OU=App, O=EbiK, L=Unknown, ST=Unknown, C=DE"
+          fi
+          export STORE_PASS KEY_PASS
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$APK" signed/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign --ks release-key.jks --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out signed/EbiK-Alignment-Release.apk signed/aligned.apk
+
+      - name: Verify APK signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose signed/EbiK-Alignment-Release.apk
+          echo "APK signature verified successfully."
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: EbiK-Alignment-Release
+          path: signed/EbiK-Alignment-Release.apk
+          if-no-files-found: error
